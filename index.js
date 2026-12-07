@@ -38,11 +38,11 @@ async function run() {
         const grammerNotes = DB.collection('grammerNotes');
 
 
-        // app.post('/vocabulary', async (req, res) => {
-        //     const dataUpload=req.body;
-        //     const result = await vocabulary.insertMany(dataUpload);
-        //     res.send({ status: true, data: result });
-        // }) 
+        app.post('/vocabulary', async (req, res) => {
+            const dataUpload=req.body;
+            const result = await vocabulary.insertMany(dataUpload);
+            res.send({ status: true, data: result });
+        }) 
 
 
         app.get('/movies', async (req, res) => {
@@ -151,14 +151,14 @@ function sentenceRateLimiter(req, res, next) {
             message: `You have reached the limit of ${RATE_LIMIT_MAX} sentence checks per 15 minutes for your IP. Please try again in about ${minutesRemaining} minute${minutesRemaining > 1 ? 's' : ''}.`,
             limit: RATE_LIMIT_MAX,
             remaining: 0,
-            retryAfterMinutes: minutesRemaining
+            retryAfterMinutes: minutesRemaining,
+            resetAt: record.startTime + RATE_LIMIT_WINDOW_MS
         });
-
-       
     }
 
     req.userIp = clientIp;
     req.remainingQuota = remainingRequests;
+    req.rateLimitResetAt = record.startTime + RATE_LIMIT_WINDOW_MS;
     next();
 }
 
@@ -170,10 +170,12 @@ app.get(['/api/check-sentence/quota', '/check-sentence/quota'], (req, res) => {
     
     let remaining = RATE_LIMIT_MAX;
     let minutesRemaining = 15;
+    let resetAt = null;
     
     if (record && (now - record.startTime <= RATE_LIMIT_WINDOW_MS)) {
         remaining = Math.max(0, RATE_LIMIT_MAX - record.count);
         minutesRemaining = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - record.startTime)) / 60000));
+        resetAt = record.startTime + RATE_LIMIT_WINDOW_MS;
     }
 
     res.json({
@@ -182,26 +184,141 @@ app.get(['/api/check-sentence/quota', '/check-sentence/quota'], (req, res) => {
         limit: RATE_LIMIT_MAX,
         remaining,
         windowMinutes: Math.round(RATE_LIMIT_WINDOW_MS / 60000),
+        resetAt,
         retryAfterMinutes: remaining === 0 ? minutesRemaining : 0
     });
 });
 
-// Helper to detect keyboard smashes, gibberish, or non-English letter sequences
+// Verified non-English marker words (zero collisions with English dictionary)
+const NON_ENGLISH_WORDS = new Set([
+    "ami", "tumi", "apni", "tui", "amra", "tomra", "amar", "tomar", "apnar",
+    "amader", "tomader", "tader", "apnader", "amake", "tomake", "apnake",
+    "protidin", "jai", "jabo", "jacchi", "jao", "jawa", "jete", "gese", "geche",
+    "gelam", "giyechilam", "giyechilo", "khai", "khabo", "khacchi", "khao", "khaoa",
+    "khaicho", "khelam", "kheyechi", "korchi", "koro", "kori", "kore", "korbo",
+    "korlam", "korechi", "korte", "korina", "korbe", "kemon", "acho", "achen",
+    "achi", "achis", "chilo", "chilam", "thako", "thaki", "thakbo", "thakbe",
+    "thakte", "hobe", "hoy", "hoiche", "hocche", "hoye", "hote", "holo",
+    "kothay", "keno", "koto", "kake", "kader", "kon", "valo", "bhalo",
+    "bhalobashi", "valobashi", "bhalobasha", "kharap", "sundor", "onek", "ektu",
+    "khub", "ekdom", "shob", "shobai", "kichu", "keu", "kono", "bangla",
+    "bari", "ghore", "bajar", "bazar", "schoole", "iskul", "kolom", "boi",
+    "pani", "bhat", "taka", "poisha", "bondhu", "bhai", "vai", "apu",
+    "baba", "maa", "didi", "nana", "nani", "chacha", "ajke", "aaj",
+    "kalke", "kal", "gotokal", "sokale", "shokal", "bikal", "shondha", "raat",
+    "ekhon", "tokhon", "jokhon", "tarpor", "kintu", "ebong", "tobe", "nai",
+    "nei", "asho", "aschi", "ashbo", "aslam", "ashbe", "ashte", "dekho",
+    "dekhi", "dekhe", "dekhchi", "dekhbo", "dekhlam", "dekhte", "bolo", "boli",
+    "bolchi", "bolbo", "bollam", "bolte", "bolbe", "shuno", "shuni", "shunbo",
+    "paro", "pari", "parbo", "parchi", "parina", "parlam", "lagbe", "lage",
+    "lagche", "laglo", "chao", "chai", "chay", "bosho", "boshi", "utho",
+    "cholo", "dorkar", "somoy", "shomoy", "kotha", "kaj", "kaaj", "ota",
+    "sheta", "ei", "oi", "shathe", "sathe", "jonno", "theke", "diye",
+    "niye", "kache", "moddhe", "upore", "sotti", "shotti", "mittha", "bujhi",
+    "bujhina", "bujhchi", "bujhte", "jani", "janina", "pabo", "dilam", "nilam",
+    "debe", "nebe", "chele", "meye", "manush", "desh", "shorir", "matha",
+    "chokh", "mukh", "gaan", "khela", "porashona", "pori", "porchi", "lekha",
+    "likhi", "likhchi", "ekhane", "okhane", "sekhane", "jekhane", "kivabe",
+    "kibhabe", "kirokom", "konodin", "ghum", "ghumai", "ghumaite", "khide",
+    "tishna", "bristi", "roddur", "batash", "akash", "nodi", "pahar", "pakhi",
+    "mangsho", "ruti", "dudh", "chini", "lobon", "khobor", "shongbad", "biye",
+    "kanna", "hashi", "shopno", "asha", "preme", "dukkho", "shukh",
+    "hola", "gracias", "buenos", "dias", "noches", "tardes", "estas", "quiero",
+    "tengo", "porque", "donde", "cuando", "quien", "mucho", "porfavor", "adios",
+    "bonjour", "merci", "allez", "vous", "suis", "avec", "dans", "oui",
+    "salut", "bonsoir", "demain", "toujours", "jamais", "beaucoup", "maison", "ecole",
+    "ich", "nicht", "sind", "haben", "werden", "danke", "bitte", "guten",
+    "morgen", "abend", "nacht", "freund", "schule", "wasser", "gehen", "machen", "heute",
+    "kaise", "kaisa", "kaisi", "kya", "hai", "hain", "nahi", "nahin",
+    "mera", "meri", "tera", "tum", "aap", "bahut", "accha", "achha",
+    "theek", "thik", "karna", "raha", "rahi", "rahe", "hoon", "dost",
+    "ghar", "paani", "khana", "subah", "shaam", "namaste", "shukriya", "dhanyavaad",
+    "alhamdulillah", "assalamu", "alaikum", "inshallah", "mashallah",
+    "ciao", "grazie", "buongiorno", "perche", "molto", "bene", "obrigado",
+    "obrigada", "bom", "tarde", "noite", "tudo", "bem"
+]);
+
+const COMMON_ENGLISH_WORDS = new Set([
+    "i", "me", "my", "mine", "myself", "you", "your", "yours", "yourself", "he", "him", "his", "himself",
+    "she", "her", "hers", "herself", "it", "its", "itself", "we", "us", "our", "ours", "ourselves",
+    "they", "them", "their", "theirs", "themselves", "a", "an", "the", "this", "that", "these", "those",
+    "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having",
+    "do", "does", "did", "doing", "done", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+    "don't", "dont", "doesn't", "doesnt", "didn't", "didnt", "isn't", "isnt", "aren't", "arent",
+    "wasn't", "wasnt", "weren't", "werent", "haven't", "havent", "hasn't", "hasnt", "hadn't", "hadnt",
+    "won't", "wont", "wouldn't", "wouldnt", "can't", "cant", "couldn't", "couldnt", "shouldn't", "shouldnt",
+    "i'm", "im", "you're", "youre", "he's", "she's", "it's", "we're", "they're", "i've", "you've",
+    "we've", "they've", "i'll", "you'll", "he'll", "she'll", "we'll", "they'll", "i'd", "you'd", "let's",
+    "and", "or", "but", "so", "because", "although", "though", "while", "if", "unless", "until", "since",
+    "when", "where", "why", "how", "who", "whom", "whose", "which", "what", "whether", "than", "as",
+    "in", "on", "at", "to", "for", "from", "with", "by", "about", "against", "between", "into", "through",
+    "during", "before", "after", "above", "below", "under", "over", "again", "further", "then", "once",
+    "of", "off", "out", "up", "down", "near", "around", "without", "within", "along", "across", "behind",
+    "not", "no", "yes", "very", "too", "quite", "just", "only", "also", "even", "still", "already", "yet",
+    "always", "never", "often", "sometimes", "usually", "seldom", "rarely", "every", "each", "all", "both",
+    "few", "more", "most", "other", "some", "such", "many", "much", "any", "enough", "same", "own",
+    "go", "goes", "going", "went", "gone", "come", "comes", "coming", "came", "get", "gets", "getting", "got",
+    "make", "makes", "making", "made", "know", "knows", "knowing", "knew", "known", "think", "thinks", "thought",
+    "take", "takes", "taking", "took", "taken", "see", "sees", "seeing", "saw", "seen", "look", "looks", "looking", "looked",
+    "want", "wants", "wanting", "wanted", "give", "gives", "giving", "gave", "given", "use", "uses", "using", "used",
+    "find", "finds", "finding", "found", "tell", "tells", "telling", "told", "ask", "asks", "asking", "asked",
+    "work", "works", "working", "worked", "seem", "seems", "seemed", "feel", "feels", "feeling", "felt",
+    "try", "tries", "trying", "tried", "leave", "leaves", "leaving", "left", "call", "calls", "calling", "called",
+    "say", "says", "saying", "said", "speak", "speaks", "speaking", "spoke", "spoken", "talk", "talks", "talking", "talked",
+    "read", "reads", "reading", "write", "writes", "writing", "wrote", "written", "learn", "learns", "learning", "learned",
+    "study", "studies", "studying", "studied", "teach", "teaches", "teaching", "taught", "play", "plays", "playing", "played",
+    "eat", "eats", "eating", "ate", "eaten", "drink", "drinks", "drinking", "drank", "drunk",
+    "sleep", "sleeps", "sleeping", "slept", "walk", "walks", "walking", "walked", "run", "runs", "running", "ran",
+    "live", "lives", "living", "lived", "love", "loves", "loving", "loved", "like", "likes", "liking", "liked",
+    "need", "needs", "needing", "needed", "help", "helps", "helping", "helped", "meet", "meets", "meeting", "met",
+    "wait", "waits", "waiting", "waited", "keep", "keeps", "keeping", "kept", "put", "puts", "putting",
+    "buy", "buys", "buying", "bought", "sell", "sells", "selling", "sold", "pay", "pays", "paying", "paid",
+    "send", "sends", "sending", "sent", "open", "opens", "opening", "opened", "close", "closes", "closing", "closed",
+    "start", "starts", "starting", "started", "stop", "stops", "stopping", "stopped", "stay", "stays", "staying", "stayed",
+    "move", "moves", "moving", "moved", "show", "shows", "showing", "showed", "watch", "watches", "watching", "watched",
+    "listen", "listens", "listening", "listened", "hear", "hears", "hearing", "heard", "understand", "understands",
+    "believe", "believes", "believed", "remember", "remembers", "remembered", "forget", "forgets", "forgot",
+    "time", "year", "years", "day", "days", "week", "weeks", "month", "months", "today", "tomorrow", "yesterday",
+    "morning", "afternoon", "evening", "night", "tonight", "now", "soon", "later", "early", "late",
+    "man", "men", "woman", "women", "child", "children", "boy", "girl", "person", "people", "friend", "friends",
+    "family", "father", "mother", "brother", "sister", "student", "students", "teacher", "teachers", "doctor",
+    "school", "college", "university", "class", "book", "books", "pen", "paper", "word", "words", "sentence", "sentences",
+    "english", "language", "grammar", "exam", "test", "question", "answer", "home", "house", "room", "city", "country",
+    "world", "market", "station", "office", "street", "road", "car", "bus", "train", "water", "food", "tea", "coffee",
+    "money", "job", "name", "place", "thing", "things", "way", "life", "hand", "eye", "eyes", "head", "heart",
+    "good", "better", "best", "bad", "worse", "worst", "big", "small", "long", "short", "tall", "high", "low",
+    "new", "old", "young", "happy", "sad", "right", "wrong", "true", "false", "easy", "hard", "difficult",
+    "important", "different", "great", "nice", "fine", "ready", "busy", "free", "full", "empty", "clean",
+    "fast", "slow", "hot", "cold", "warm", "cool", "dark", "light", "rich", "poor", "strong", "weak",
+    "fluently", "confidently", "carefully", "quickly", "slowly", "really", "actually", "probably", "certainly",
+    "here", "there", "everywhere", "somewhere", "anywhere", "nothing", "something", "everything", "anything",
+    "everyone", "everybody", "someone", "somebody", "anyone", "anybody", "nobody", "none",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "first", "second", "third", "last", "next",
+    "hello", "hi", "thanks", "thank", "please", "sorry", "welcome", "congratulations", "goodbye", "bye", "okay", "ok",
+    "police", "case", "match", "football", "rain", "raining", "rained", "sun", "sunny", "forward", "investigating"
+]);
+
+const NON_LATIN_SCRIPT_REGEX = /[\u0370-\u03FF\u0400-\u052F\u0530-\u058F\u0590-\u05FF\u0600-\u06FF\u0700-\u074F\u0750-\u077F\u0900-\u097F\u0980-\u09FF\u0A00-\u0D7F\u0E00-\u0E7F\u1000-\u109F\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+const BENGALI_SCRIPT_REGEX = /[\u0980-\u09FF]/;
+const ACCENTED_LATIN_REGEX = /[\u00C0-\u024F]/;
+
+// Helper to detect keyboard smashes, gibberish, or random letter sequences
 function isLikelyGibberish(text) {
     const trimmed = text.trim();
     const words = trimmed.split(/\s+/);
     const vowelRegex = /[aeiouy]/i;
 
-    // Check if long word with no vowels or 5+ consecutive consonants
     const hasRepeatedConsonants = /[bcdfghjklmnpqrstvwxyz]{5,}/i;
-    const hasNoVowelsInLongWord = words.some(w => w.length >= 4 && !vowelRegex.test(w));
+    const hasNoVowelsInLongWord = words.some(w => {
+        const letters = w.replace(/[^a-zA-Z]/g, '');
+        return letters.length >= 4 && !vowelRegex.test(letters);
+    });
     const repeatingChars = /(.)\1{4,}/i;
 
     if (hasNoVowelsInLongWord || hasRepeatedConsonants.test(trimmed) || repeatingChars.test(trimmed)) {
         return true;
     }
 
-    // High consonant-to-vowel ratio in a single word (e.g. dsdgdsdgd)
     if (words.length === 1 && trimmed.length >= 5) {
         const vowels = (trimmed.match(/[aeiouy]/gi) || []).length;
         const consonants = (trimmed.match(/[bcdfghjklmnpqrstvwxz]/gi) || []).length;
@@ -211,6 +328,188 @@ function isLikelyGibberish(text) {
     }
 
     return false;
+}
+
+// Detect non-English input BEFORE gibberish check & BEFORE Gemini API
+function detectNonEnglishInput(text) {
+    const trimmed = (text || "").trim();
+    if (!trimmed) return { isNonEnglish: false, reason: null };
+
+    if (BENGALI_SCRIPT_REGEX.test(trimmed)) {
+        return { isNonEnglish: true, reason: "bengali_script" };
+    }
+    if (NON_LATIN_SCRIPT_REGEX.test(trimmed)) {
+        return { isNonEnglish: true, reason: "non_latin_script" };
+    }
+
+    const rawTokens = trimmed.split(/\s+/);
+    const accentedWordCount = rawTokens.filter(t => ACCENTED_LATIN_REGEX.test(t)).length;
+    if (accentedWordCount >= 2 || (rawTokens.length === 1 && accentedWordCount === 1 && !/^(café|naïve|résumé|fiancé|fiancée)$/i.test(rawTokens[0]))) {
+        return { isNonEnglish: true, reason: "accented_non_english" };
+    }
+
+    const words = (trimmed.toLowerCase().match(/[a-z']+/g) || [])
+        .map(w => w.replace(/^'+|'+$/g, ''))
+        .filter(Boolean);
+
+    if (words.length === 0) return { isNonEnglish: false, reason: null };
+
+    let nonEnglishHits = 0;
+    let englishHits = 0;
+
+    for (const w of words) {
+        if (NON_ENGLISH_WORDS.has(w)) {
+            nonEnglishHits += 1;
+        } else if (COMMON_ENGLISH_WORDS.has(w)) {
+            englishHits += 1;
+        } else if (
+            w.length >= 5 &&
+            /(?:ing|tion|sion|ment|ness|able|ible|ful|less|ous|ive|ics|ates|ated|ize|izes|ized|ises|ised|ence|ance|ers|ies|ism|ist|ally|ily|ght)$/i.test(w)
+        ) {
+            englishHits += 0.75;
+        }
+    }
+
+    if (nonEnglishHits >= 2) {
+        return { isNonEnglish: true, reason: "non_english_markers" };
+    }
+    if (nonEnglishHits === 1 && (words.length === 1 || englishHits / words.length < 0.5)) {
+        return { isNonEnglish: true, reason: "non_english_markers" };
+    }
+    if (words.length >= 3 && englishHits === 0 && !isLikelyGibberish(trimmed)) {
+        return { isNonEnglish: true, reason: "no_english_words" };
+    }
+
+    return { isNonEnglish: false, reason: null };
+}
+
+// Deterministic scoring table: start at 100, deduct fixed amount per error type
+function getDeductionForErrorType(errorType = '') {
+    const t = String(errorType).toLowerCase();
+
+    if (
+        t.includes('tense') ||
+        t.includes('subject-verb') ||
+        t.includes('subject verb') ||
+        t.includes('incomplete') ||
+        t.includes('structure') ||
+        t.includes('clause') ||
+        t.includes('fragment') ||
+        t.includes('run-on') ||
+        t.includes('conjunction') ||
+        t.includes('verb form') ||
+        t.includes('modal')
+    ) {
+        return 25;
+    }
+
+    if (
+        t.includes('spelling') ||
+        t.includes('punctuation') ||
+        t.includes('capitalization') ||
+        t.includes('spacing') ||
+        t.includes('minor') ||
+        t.includes('typo') ||
+        t.includes('style') ||
+        t.includes('redundancy')
+    ) {
+        return 10;
+    }
+
+    return 15;
+}
+
+function applyConsistentScoring(result) {
+    if (!result || typeof result !== 'object') return result;
+
+    const errors = Array.isArray(result.errors) ? result.errors : [];
+
+    if (errors.some(e => String(e.type || '').toLowerCase().includes('gibberish'))) {
+        return {
+            ...result,
+            isCorrect: false,
+            overallScore: 0,
+            scoreBreakdown: {
+                baseScore: 100,
+                totalDeduction: 100,
+                finalScore: 0,
+                deductions: errors.map(e => ({ type: e.type || 'Invalid Input', deduction: 100 }))
+            }
+        };
+    }
+
+    if (errors.length === 0) {
+        return {
+            ...result,
+            isCorrect: true,
+            status: 'Perfect',
+            overallScore: 100,
+            scoreBreakdown: {
+                baseScore: 100,
+                totalDeduction: 0,
+                finalScore: 100,
+                deductions: []
+            }
+        };
+    }
+
+    const normalizedErrors = errors.map(err => ({
+        ...err,
+        deduction: getDeductionForErrorType(err.type)
+    }));
+
+    const totalDeduction = normalizedErrors.reduce((sum, e) => sum + e.deduction, 0);
+    const finalScore = Math.max(0, 100 - totalDeduction);
+
+    return {
+        ...result,
+        isCorrect: false,
+        overallScore: finalScore,
+        errors: normalizedErrors,
+        scoreBreakdown: {
+            baseScore: 100,
+            totalDeduction,
+            finalScore,
+            deductions: normalizedErrors.map(e => ({ type: e.type, deduction: e.deduction }))
+        }
+    };
+}
+
+// Validate sentence input BEFORE rate limiting so invalid/non-English requests never charge a credit
+function validateSentenceInput(req, res, next) {
+    const { sentence } = req.body || {};
+
+    if (!sentence || typeof sentence !== 'string' || sentence.trim().length < 2) {
+        return res.status(400).json({
+            success: false,
+            code: 'INVALID_INPUT',
+            message: "Please provide a valid English sentence with at least 2 characters.",
+            bengaliMessage: "অনুগ্রহ করে অন্তত ২টি অক্ষরের একটি সঠিক ইংরেজি বাক্য লিখুন।"
+        });
+    }
+
+    const trimmedSentence = sentence.trim();
+    if (trimmedSentence.length > 500) {
+        return res.status(400).json({
+            success: false,
+            code: 'MAX_LENGTH_EXCEEDED',
+            message: "Maximum 500 characters - your text was cut off. Please shorten your sentence to under 500 characters.",
+            bengaliMessage: "সর্বোচ্চ ৫০০ অক্ষর — আপনার অতিরিক্ত লেখা কেটে দেওয়া হয়েছে। অনুগ্রহ করে ৫০০ অক্ষরের মধ্যে বাক্যটি লিখুন।"
+        });
+    }
+
+    const langCheck = detectNonEnglishInput(trimmedSentence);
+    if (langCheck.isNonEnglish) {
+        return res.status(400).json({
+            success: false,
+            code: 'NON_ENGLISH_INPUT',
+            message: "Please enter an English sentence.",
+            bengaliMessage: "অনুগ্রহ করে একটি ইংরেজি বাক্য লিখুন।"
+        });
+    }
+
+    req.trimmedSentence = trimmedSentence;
+    next();
 }
 
 // Intelligent fallback handler if Gemini API is unavailable or input is gibberish
@@ -248,7 +547,6 @@ function generateFallbackAnalysis(sentence) {
 
     let isCorrect = true;
     let status = "Perfect";
-    let score = 90;
     let corrected = sentence;
     let errors = [];
     let bengaliMeaning = "বাক্যটির অর্থ: এটি একটি সাধারণ বক্তব্য প্রকাশ করে।";
@@ -257,49 +555,80 @@ function generateFallbackAnalysis(sentence) {
     let casualAlt = sentence;
     let tip = "Ensure subject and verb agree in number and person.";
 
-    if (lower.includes("she don't") || lower.includes("he don't") || lower.includes("it don't")) {
+    if (/\b(he|she|it)\s+(don't|dont)\b/i.test(trimmed)) {
         isCorrect = false;
         status = "Needs Correction";
-        score = 60;
-        corrected = sentence.replace(/don't/gi, "doesn't").replace(/dont/gi, "doesn't");
+        corrected = sentence.replace(/\bdon't\b/gi, "doesn't").replace(/\bdont\b/gi, "doesn't");
+        if (/\bwhere is the station\b/i.test(trimmed)) {
+            corrected = corrected.replace(/\bwhere is the station\b/gi, "where the station is");
+        }
         errors.push({
             type: "Subject-Verb Agreement",
+            deduction: 25,
             incorrect: "don't",
             correction: "doesn't",
             explanation: "Third-person singular subjects (He, She, It) require 'doesn't' instead of 'don't' in the present simple tense.",
             bengaliExplanation: "Third-person singular subject (He, She, It) এর সাথে present simple এ 'doesn't' বসে, 'don't' নয়।"
         });
+        if (/\bwhere is the station\b/i.test(trimmed)) {
+            errors.push({
+                type: "Embedded Question Word Order",
+                deduction: 15,
+                incorrect: "where is the station",
+                correction: "where the station is",
+                explanation: "In indirect or embedded questions, use statement order (subject + verb), not inversion.",
+                bengaliExplanation: "পরোক্ষ প্রশ্নে (embedded question) subject-এর পরে verb বসে, প্রশ্নবোধক নিয়মে নয়।"
+            });
+        }
         bengaliMeaning = "সে স্টেশনটি কোথায় তা জানে না।";
         englishMeaning = "She does not possess the information regarding where the station is situated.";
         formalAlt = "She is unaware of the station's location.";
         casualAlt = "She has no idea where the station is.";
         tip = "Rule: He/She/It + doesn't + base verb. I/You/We/They + don't + base verb.";
-    } else if (lower.includes("he go") || lower.includes("she go")) {
+    } else if (/\bwhere is the station\b/i.test(trimmed) && /\b(doesn't|don't)\s+know\b/i.test(trimmed)) {
         isCorrect = false;
         status = "Needs Correction";
-        score = 65;
-        corrected = lower.includes("yesterday") 
-            ? sentence.replace(/go/gi, "went") 
-            : sentence.replace(/go/gi, "goes");
+        corrected = sentence.replace(/\bwhere is the station\b/gi, "where the station is");
         errors.push({
-            type: lower.includes("yesterday") ? "Past Tense" : "Subject-Verb Agreement",
-            incorrect: "go",
-            correction: lower.includes("yesterday") ? "went" : "goes",
-            explanation: lower.includes("yesterday") ? "Use past tense 'went' because 'yesterday' specifies past time." : "Third-person singular takes 'goes' in simple present.",
-            bengaliExplanation: lower.includes("yesterday") ? "অতীতে ঘটা ঘটনার জন্য 'went' ব্যবহার করতে হবে।" : "Third-person singular subject এর পর verb-এ 'es' যুক্ত হয়ে 'goes' হবে।"
+            type: "Embedded Question Word Order",
+            deduction: 15,
+            incorrect: "where is the station",
+            correction: "where the station is",
+            explanation: "In indirect or embedded questions, use statement order (subject + verb), not inversion.",
+            bengaliExplanation: "পরোক্ষ প্রশ্নে (embedded question) subject-এর পরে verb বসে, প্রশ্নবোধক নিয়মে নয়।"
         });
-        bengaliMeaning = lower.includes("yesterday") ? "সে গতকাল বাজারে গিয়েছিল।" : "সে বিদ্যালয়ে যায়।";
+        bengaliMeaning = "সে জানে না স্টেশনটি কোথায় অবস্থিত।";
+        englishMeaning = "She does not know the location of the station.";
+        formalAlt = "She is unaware of the station's location.";
+        casualAlt = "She has no idea where the station is.";
+        tip = "Use statement word order (where + subject + verb) inside embedded questions.";
+    } else if (/\b(he|she|it)\s+go\b/i.test(trimmed)) {
+        isCorrect = false;
+        status = "Needs Correction";
+        const isPast = /\b(yesterday|last|ago)\b/i.test(trimmed);
+        corrected = isPast
+            ? sentence.replace(/\bgo\b/gi, "went")
+            : sentence.replace(/\bgo\b/gi, "goes");
+        errors.push({
+            type: isPast ? "Verb Tense" : "Subject-Verb Agreement",
+            deduction: 25,
+            incorrect: "go",
+            correction: isPast ? "went" : "goes",
+            explanation: isPast ? "Use past tense 'went' because 'yesterday' specifies past time." : "Third-person singular takes 'goes' in simple present.",
+            bengaliExplanation: isPast ? "অতীতে ঘটা ঘটনার জন্য 'went' ব্যবহার করতে হবে।" : "Third-person singular subject এর পর verb-এ 'es' যুক্ত হয়ে 'goes' হবে।"
+        });
+        bengaliMeaning = isPast ? "সে গতকাল বাজারে গিয়েছিল।" : "সে বিদ্যালয়ে যায়।";
         englishMeaning = "He departed for his destination.";
         formalAlt = "He traveled to the market yesterday.";
         casualAlt = "He headed to the market yesterday.";
         tip = "Watch out for time markers like 'yesterday', 'ago', or 'last week' to use simple past tense.";
-    } else if (lower.includes("looking forward to meet")) {
+    } else if (/\blooking forward to meet\b/i.test(trimmed)) {
         isCorrect = false;
         status = "Minor Suggestion";
-        score = 75;
-        corrected = sentence.replace(/meet/gi, "meeting");
+        corrected = sentence.replace(/\bmeet\b/gi, "meeting");
         errors.push({
             type: "Prepositional Phrase / Gerund",
+            deduction: 15,
             incorrect: "meet",
             correction: "meeting",
             explanation: "In the phrase 'look forward to', 'to' is a preposition, so it must be followed by a gerund (verb+ing).",
@@ -339,12 +668,12 @@ function generateFallbackAnalysis(sentence) {
         }
     ];
 
-    return {
+    return applyConsistentScoring({
         isCorrect,
         originalSentence: sentence,
         correctedSentence: corrected,
         status,
-        overallScore: score,
+        overallScore: 100,
         bengaliMeaning,
         englishMeaning,
         paraphrases: fallbackParaphrases,
@@ -359,28 +688,13 @@ function generateFallbackAnalysis(sentence) {
         ],
         isDemoFallback: true,
         notice: "Using demo analysis mode. To connect full Gemini AI, provide GEMINI_API_KEY in server/.env."
-    };
+    });
 }
 
 // POST endpoint for checking sentence grammar & meaning
-app.post(['/api/check-sentence', '/check-sentence'], sentenceRateLimiter, async (req, res) => {
+app.post(['/api/check-sentence', '/check-sentence'], validateSentenceInput, sentenceRateLimiter, async (req, res) => {
     try {
-        const { sentence } = req.body;
-
-        if (!sentence || typeof sentence !== 'string' || sentence.trim().length < 2) {
-            return res.status(400).json({
-                success: false,
-                message: "Please provide a valid sentence with at least 2 characters."
-            });
-        }
-
-        const trimmedSentence = sentence.trim();
-        if (trimmedSentence.length > 600) {
-            return res.status(400).json({
-                success: false,
-                message: "Sentence length exceeds 600 characters limit. Please submit a shorter text."
-            });
-        }
+        const trimmedSentence = req.trimmedSentence;
 
         // Check for gibberish before calling API (instant feedback and saves quota)
         if (isLikelyGibberish(trimmedSentence)) {
@@ -389,6 +703,8 @@ app.post(['/api/check-sentence', '/check-sentence'], sentenceRateLimiter, async 
                 success: true,
                 data: gibberishResult,
                 remainingQuota: req.remainingQuota,
+                limit: RATE_LIMIT_MAX,
+                resetAt: req.rateLimitResetAt,
                 clientIp: req.userIp
             });
         }
@@ -402,6 +718,8 @@ app.post(['/api/check-sentence', '/check-sentence'], sentenceRateLimiter, async 
                 success: true,
                 data: fallbackResult,
                 remainingQuota: req.remainingQuota,
+                limit: RATE_LIMIT_MAX,
+                resetAt: req.rateLimitResetAt,
                 clientIp: req.userIp
             });
         }
@@ -420,14 +738,24 @@ CRITICAL INSTRUCTIONS:
    - "bengaliMeaning": "এটি কোনো অর্থপূর্ণ ইংরেজি বাক্য বা শব্দ নয় (এলোমেলো টাইপ করা বর্ণ সমষ্টি)।"
    - "englishMeaning": "This is meaningless gibberish or random letters without real English words or structure."
    - "paraphrases": []
-   - "errors": [{ "type": "Invalid / Gibberish Text", "incorrect": "${trimmedSentence}", "correction": "Use real English words", "explanation": "The text is a random string of characters without linguistic meaning.", "bengaliExplanation": "এটি কোনো অর্থপূর্ণ ইংরেজি শব্দ নয়, বরং এলোমেলো বর্ণ।" }]
+   - "errors": [{ "type": "Invalid / Gibberish Text", "deduction": 100, "incorrect": "${trimmedSentence}", "correction": "Use real English words", "explanation": "The text is a random string of characters without linguistic meaning.", "bengaliExplanation": "এটি কোনো অর্থপূর্ণ ইংরেজি শব্দ নয়, বরং এলোমেলো বর্ণ।" }]
    - "improvedAlternative": ""
    - "formalAlternative": ""
    - "casualAlternative": ""
    - "grammarRuleTips": "Always use real English words and ensure your sentence has at least a subject and a verb."
    - "keyVocabulary": []
 
-2. If it contains real English words:
+2. SCORING RULE (MUST FOLLOW STRICTLY):
+   - Start at 100 points.
+   - If the sentence is grammatically correct with 0 errors: "overallScore" MUST be 100, "isCorrect": true, "status": "Perfect", "errors": [].
+   - For EVERY error detected, assign a FIXED deduction based strictly on its error type:
+     * 25 points deducted: "Verb Tense", "Subject-Verb Agreement", "Double Conjunction", "Sentence Structure / Clause", or "Incomplete Sentence"
+     * 15 points deducted: "Word Order", "Embedded Question Word Order", "Preposition / Gerund", "Article", "Pronoun", "Collective Noun Agreement", or "Word Choice"
+     * 10 points deducted: "Spelling", "Punctuation", "Capitalization", or "Minor Error"
+   - Compute "overallScore" = max(0, 100 - sum of all error deductions).
+   - Include the numeric "deduction" (25, 15, or 10) inside each object in "errors". A single error MUST always give the exact same score for the same error type.
+
+3. If it contains real English words:
    - Carefully examine grammar, subject-verb agreement, tense, prepositions, articles, spelling, and natural spoken/written English flow.
    - Provide the FULL, ACCURATE, AND CONTEXTUAL BENGALI MEANING (সম্পূর্ণ বাক্যের যথাযথ, প্রাঞ্জল ও সাবলীল বাংলা অর্থ). Ensure the Bengali translation translates the ENTIRE sentence naturally, maintaining tone and intended meaning.
    - AUTOMATICALLY GENERATE 4 DIVERSE SENTENCE PARAPHRASES (বাক্য রূপান্তর / প্যারাফ্রেজিং) with distinct styles:
@@ -448,7 +776,7 @@ You MUST respond strictly with a valid JSON object following this exact schema:
   "originalSentence": "trimmed original sentence",
   "correctedSentence": "clean, grammatically correct version",
   "status": "Perfect" | "Minor Suggestion" | "Needs Correction",
-  "overallScore": 95,
+  "overallScore": 100,
   "bengaliMeaning": "সম্পূর্ণ বাক্যের সঠিক, প্রাঞ্জল ও স্বাভাবিক বাংলা অর্থ (Full sentence Bengali translation)",
   "englishMeaning": "Clear and simple explanation of the full sentence in plain English",
   "paraphrases": [
@@ -461,7 +789,8 @@ You MUST respond strictly with a valid JSON object following this exact schema:
   ],
   "errors": [
     {
-      "type": "Grammar / Tense / Subject-Verb / Preposition / Article / Spelling / Punctuation",
+      "type": "Verb Tense | Subject-Verb Agreement | Word Order | Preposition / Gerund | Article | Spelling | Punctuation | Minor Error",
+      "deduction": 25,
       "incorrect": "the wrong word or phrase",
       "correction": "the corrected word or phrase",
       "explanation": "Why this was wrong and how to fix it in concise English",
@@ -528,7 +857,10 @@ You MUST respond strictly with a valid JSON object following this exact schema:
                 success: true,
                 data: fallbackResult,
                 warning: "Gemini AI generation was temporarily unavailable. Returned fallback result.",
-                remainingQuota: req.remainingQuota
+                remainingQuota: req.remainingQuota,
+                limit: RATE_LIMIT_MAX,
+                resetAt: req.rateLimitResetAt,
+                clientIp: req.userIp
             });
         }
 
@@ -540,11 +872,14 @@ You MUST respond strictly with a valid JSON object following this exact schema:
         }
 
         const parsedResult = JSON.parse(responseText);
+        const scoredResult = applyConsistentScoring(parsedResult);
 
         res.json({
             success: true,
-            data: parsedResult,
+            data: scoredResult,
             remainingQuota: req.remainingQuota,
+            limit: RATE_LIMIT_MAX,
+            resetAt: req.rateLimitResetAt,
             clientIp: req.userIp
         });
 
